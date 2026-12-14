@@ -9,11 +9,13 @@ from ..call import http as _ch, signaling as _cs, messages as _cm
 
 class CallSession:
     """A live call: bundles the media (aiortc) + signaling channel so the caller can end it."""
-    def __init__(self, room_id, media, signaling, thread_id):
+    def __init__(self, room_id, media, signaling, thread_id, ev=None):
         self.room_id = room_id
         self.media = media
         self.signaling = signaling
         self.thread_id = thread_id
+        self.ev = ev
+        self._ended = False
 
     def mute(self):
         """Stop sending our audio (mic off)."""
@@ -32,12 +34,24 @@ class CallSession:
         if self.media: self.media.set_video(False)
 
     async def end(self):
+        """Hang up: close the media PeerConnection (DTLS/ICE teardown) and the signaling channel.
+        The SFU sees the peer drop and tears the room down. Idempotent."""
+        if self._ended:
+            return
+        self._ended = True
         try:
+            if self.media:
+                await self.media.close()      # close the PC first so the peer gets the teardown
+        finally:
             if self.signaling:
                 self.signaling.disconnect()
-        finally:
-            if self.media:
-                await self.media.close()
+            if self.ev:
+                try: self.ev.emit("call.ended", {"room_id": self.room_id, "thread_id": self.thread_id})
+                except Exception: pass
+
+    async def hangup(self):
+        """Alias for end()."""
+        await self.end()
 
 class CallsMixin:
     """Instagram web calls (Zenon RTC) — pure-Python signaling over rpsignaling + aiortc media."""
@@ -61,15 +75,21 @@ class CallsMixin:
         return None
 
     def _my_participant_id(self, short_thread, peer_eimu, tokens):
-        """My Zenon participant id (== the offer envelope's f19.f1) = StartCallPeerDetails all_participants
-        minus the peer. Distinct from the viewer FBID (actor_id) and the pk."""
+        """My Zenon participant id (the offer envelope's f19.f1), from StartCallPeerDetails.
+
+        Verified, not guessed: the peer must actually be in the door and there must be exactly one
+        other participant (the 1:1 case) — that one is us. Returns None if it can't be confirmed, so
+        the caller aborts instead of sending someone else's id."""
         try:
             spd = _ch.start_call_peer_details(self.cookies, ig_thread_id=short_thread, peer_id=peer_eimu,
                                               tokens=tokens, proxy=self.proxy)
             ids = [n["id"] for n in spd["data"]["zenon_app"]["door"]["all_participants"]["nodes"]]
-            return next((i for i in ids if i != peer_eimu), None)
         except Exception:
             return None
+        if str(peer_eimu) not in [str(i) for i in ids]:
+            return None
+        others = [i for i in ids if str(i) != str(peer_eimu)]
+        return others[0] if len(others) == 1 else None
 
     async def place_call(self, thread_id, *, audio_source: Optional[str] = None,
                          record_to: Optional[str] = None, relay_only: bool = False,
@@ -85,14 +105,17 @@ class CallsMixin:
         if not (actor and peer_eimu):
             raise RuntimeError("could not resolve actor/peer for thread %s" % thread_id)
         my_part = self._my_participant_id(short, peer_eimu, tokens)
+        if not my_part:
+            raise RuntimeError("could not verify your Zenon participant id for thread %s; aborting so a "
+                               "captured/placeholder id is never sent as the caller" % thread_id)
+        my_eimu = self._my_eimu(thread_id)
         ice = _ch.turn_discovery(self.cookies, short_thread=short, tokens=tokens, proxy=self.proxy)
         room_id = _ch.enter_call(self.cookies, ig_thread_id=short, peer_id=peer_eimu,
                                  actor_id=actor, tokens=tokens, proxy=self.proxy)
         if not room_id:
             raise RuntimeError("InstagramEnterCallMutation returned no room_id")
-        if my_part:
-            _ch.participants_state(self.cookies, ig_thread_id=short, peer_id=peer_eimu,
-                                   user_id=my_part, tokens=tokens, proxy=self.proxy)
+        _ch.participants_state(self.cookies, ig_thread_id=short, peer_id=peer_eimu,
+                               user_id=my_part, tokens=tokens, proxy=self.proxy)
         media = CallMedia(ice, audio_source=audio_source, record_to=record_to, relay_only=relay_only, audio_only=audio_only)
         offer_sdp = await media.create_offer()
         sig = _cs.IGWebCallSignaling(self.cookies, actor, proxy=self.proxy,
@@ -107,8 +130,8 @@ class CallsMixin:
         except Exception:
             _t6 = None
         sess_id = str(random.randint(10**9, 10**10 - 1))
-        sender = str(random.randint(10**9, 10**10 - 1))
-        part = my_part or old["participant_eimu"]
+        sender = str(my_eimu or actor)   # our own messaging id, never a random/captured one
+        part = my_part                   # verified above; no captured-template fallback
         cand_sent = [False]
 
         def _send_sdp(sdp_out):
@@ -176,7 +199,7 @@ class CallsMixin:
         threading.Thread(target=sig.listen, daemon=True).start()
         _send_sdp(offer_sdp)
         self.ev.emit("call.outgoing", {"room_id": room_id, "thread_id": thread_id, "peer": peer_eimu})
-        return CallSession(room_id, media, sig, thread_id)
+        return CallSession(room_id, media, sig, thread_id, ev=self.ev)
 
     def start_call_listener(self, thread_id=None) -> "CallsMixin":
         """Connect rpsignaling and emit a structured ``call`` event on each incoming ring."""
@@ -217,13 +240,16 @@ class CallsMixin:
         identity = web_dgw_identity(self.cookies, thread_id, proxy=self.proxy)
         actor = identity.get("fbid") or tokens.get("fbid")
         peer = ring.get("from")
+        my_part = self._my_participant_id(short, peer, tokens) if peer else None
+        if not my_part:
+            raise RuntimeError("could not verify your Zenon participant id for this ring; aborting so a "
+                               "captured/placeholder id is never sent when answering")
+        my_eimu = self._my_eimu(thread_id)
         room_id = _ch.enter_call(self.cookies, ig_thread_id=short, peer_id=peer, actor_id=actor,
                                  server_info_data=ring.get("server_info_data"),
                                  tokens=tokens, proxy=self.proxy) or ring.get("room_id")
-        my_part = self._my_participant_id(short, peer, tokens) if peer else None
-        if my_part:
-            _ch.participants_state(self.cookies, ig_thread_id=short, peer_id=peer, user_id=my_part,
-                                   server_info_data=ring.get("server_info_data"), tokens=tokens, proxy=self.proxy)
+        _ch.participants_state(self.cookies, ig_thread_id=short, peer_id=peer, user_id=my_part,
+                               server_info_data=ring.get("server_info_data"), tokens=tokens, proxy=self.proxy)
         ice = _ch.turn_discovery(self.cookies, short_thread=short, tokens=tokens, proxy=self.proxy)
         media = CallMedia(ice, audio_source=audio_source, record_to=record_to, relay_only=relay_only)
         offer_sdp = await media.create_offer()
@@ -253,10 +279,10 @@ class CallsMixin:
         sig.send_offer(_cm.load_offer_template(), room_id=room_id, sdp=offer_sdp,
                        old_room_id=old["room_id"],
                        session_id=str(random.randint(10**9, 10**10 - 1)), old_session_id=old["session_id"],
-                       sender_eimu=str(random.randint(10**9, 10**10 - 1)), old_sender_eimu=old["sender_eimu"],
-                       participant_eimu=my_part or old["participant_eimu"], old_participant_eimu=old["participant_eimu"])
+                       sender_eimu=str(my_eimu or actor), old_sender_eimu=old["sender_eimu"],
+                       participant_eimu=my_part, old_participant_eimu=old["participant_eimu"])
         self.ev.emit("call.answered", {"room_id": room_id, "thread_id": thread_id})
-        return CallSession(room_id, media, sig, thread_id)
+        return CallSession(room_id, media, sig, thread_id, ev=self.ev)
 
     def decline_call(self, ring: Dict) -> None:
         """Decline an incoming ring. Emits ``call.declined`` locally and lets the ring lapse; the server

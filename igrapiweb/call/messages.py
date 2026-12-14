@@ -126,10 +126,12 @@ def build_candidate_frame(template: bytes, *, candidate: str, room_id: str, sess
                           token: str, id9: str, eimu: str, old: Dict = CAND_TEMPLATE_OLD) -> bytes:
     """Splice this call's ids + one ICE candidate line into a captured type-3 template frame."""
     buf = bytearray(template)
-    for oldv, newv in [(old["candidate"], candidate), (old["room_id"], room_id),
-                       (old["session_id"], session_id), (old["token"], token),
-                       (old["id9"], id9), (old["eimu"], eimu)]:
-        if not newv or oldv == newv:
+    for name, oldv, newv in [("candidate", old["candidate"], candidate), ("room_id", old["room_id"], room_id),
+                             ("session_id", old["session_id"], session_id), ("token", old["token"], token),
+                             ("id9", old["id9"], id9), ("eimu", old["eimu"], eimu)]:
+        if not newv:
+            raise ValueError("candidate frame missing %s; refusing to emit the captured template value" % name)
+        if oldv == newv:
             continue
         h = _find_bin_field(bytes(buf), oldv.encode())
         if h == -1:
@@ -250,9 +252,11 @@ def build_type6_ack(template: bytes, *, room_id: str, msg_id: str, token: str, i
                     old: Dict = T6_TEMPLATE_OLD) -> bytes:
     """Build our type-6 ACK (f6=200) by echoing the SFU ping's room/msg_id/token/id9 + our eimu."""
     buf = bytearray(template)
-    for oldv, newv in [(old["msg_id"], msg_id), (old["room_id"], room_id), (old["token"], token),
-                       (old["id9"], id9), (old["eimu"], eimu)]:
-        if not newv or oldv == newv:
+    for name, oldv, newv in [("msg_id", old["msg_id"], msg_id), ("room_id", old["room_id"], room_id),
+                             ("token", old["token"], token), ("id9", old["id9"], id9), ("eimu", old["eimu"], eimu)]:
+        if not newv:
+            raise ValueError("type-6 ack missing %s; refusing to emit the captured template value" % name)
+        if oldv == newv:
             continue
         h = _find_bin_field(bytes(buf), oldv.encode())
         if h == -1:
