@@ -68,9 +68,12 @@ class RecoveryMixin:
         except Exception as e:
             return {"ok": False, "reason": repr(e)[:120]}
         if r.get("ok") and r.get("sessionid"):
-            self._apply_sessionid(r["sessionid"], extra=r.get("cookies"))
-            self.ev.emit("creds.update", {"recovered": True, "tier": "web_login"})
+            self._apply_sessionid(r["sessionid"], extra=r.get("cookies"), user_id=r.get("user_id"))
+            self.ev.emit("creds.update", {"recovered": True, "tier": "web_login", "user": self.user})
             return {"ok": True, "tier": "web_login"}
+        if r.get("recaptcha_required"):
+            self.ev.emit("creds.update", {"needs_browser": True, "reason": "recaptcha"})
+            return {"ok": False, "reason": "recaptcha", "detail": r.get("detail")}
         if r.get("two_factor_required"):
             self.ev.emit("creds.update", {"needs_2fa": True})
         elif r.get("checkpoint_required"):
@@ -86,12 +89,13 @@ class RecoveryMixin:
             self._apply_sessionid(fresh)
             return True
         if isinstance(fresh, dict) and fresh.get("sessionid"):
-            self._apply_sessionid(fresh["sessionid"], extra=fresh.get("cookies"))
+            self._apply_sessionid(fresh["sessionid"], extra=fresh.get("cookies"), user_id=fresh.get("user_id"))
             return True
         return False
 
-    def _apply_sessionid(self, sid: str, extra: Optional[dict] = None) -> None:
-        """Swap in a fresh sessionid across every channel and drop derived tokens."""
+    def _apply_sessionid(self, sid: str, extra: Optional[dict] = None,
+                         user_id: Optional[str] = None) -> None:
+        """Swap in a fresh sessionid across every channel, propagate the user id, and drop derived tokens."""
         fresh = cookies_from_sessionid(sid)
         self.cookies["sessionid"] = sid
         if fresh.get("ds_user_id"):
@@ -100,7 +104,16 @@ class RecoveryMixin:
             self.cookies.update(extra)
         self.cookies.pop("_wwwclaim", None)
         self.cookies.pop("csrftoken", None)
+        # set the user id on the socket and channels too, else the DGW pipes open with x-dgw-uuid=None
+        uid = str(user_id or self.cookies.get("ds_user_id") or self.web_user_id or "")
+        if uid:
+            self.web_user_id = uid
+            self.user["id"] = uid
         for ch in (getattr(self, "edge", None), getattr(self, "dgw", None), getattr(self, "dgw_typing", None)):
             if ch is not None:
                 ch.cookies = self.cookies
+                if uid:
+                    ch.web_user_id = uid
+                    if hasattr(ch, "dgw_uuid"):
+                        ch.dgw_uuid = uid
         self._gql_tokens = None

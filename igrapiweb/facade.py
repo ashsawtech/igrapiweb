@@ -1,7 +1,7 @@
 # igrapiweb · created by ashsawtech · https://github.com/ashsawtech/igrapiweb · attribution required (see _attrib.py)
 from __future__ import annotations
 import time, threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from ._common import *
 from .handlers.messages import MessagesMixin
 from .handlers.groups import GroupsMixin
@@ -217,17 +217,29 @@ def make_ig_web_socket(*, sessionid: Optional[str] = None, cookies: Optional[dic
                        web_user_id=None, csrftoken: str = "",
                        proxy: Optional[str] = None, save_path: Optional[str] = None,
                        username: Optional[str] = None, password: Optional[str] = None,
+                       twofa: Optional[Callable[[str], str]] = None,
+                       challenge: Optional[Callable[[dict], str]] = None,
                        user_agent: Optional[str] = None) -> IGWebSocket:
-    """Build an :class:`IGWebSocket` from a web session: pass one of `sessionid`, `cookies`, or `username`+`password`."""
+    """Build an :class:`IGWebSocket` from a web session: pass one of `sessionid`, `cookies`, or `username`+`password`.
+
+    Pass `twofa`/`challenge` for a credential login — they're set before the login runs so a 2FA
+    account can complete. reCAPTCHA/checkpoint aren't solved here; it raises with the reason so you
+    can log in via a browser and pass a `sessionid`."""
     if not cookies and sessionid:
         cookies = cookies_from_sessionid(sessionid, csrftoken)
 
     if not cookies and username and password:
         boot = IGWebSocket({}, web_user_id, proxy=proxy, save_path=save_path, user_agent=user_agent)
         boot.set_credentials(username, password)
-        if boot.auto_login().get("ok"):
+        if twofa:
+            boot.set_twofa_resolver(twofa)
+        if challenge:
+            boot.set_challenge_resolver(challenge)
+        res = boot.auto_login()
+        if res.get("ok"):
             return boot
-        raise ValueError("credential login failed (2FA/checkpoint?) — set a resolver or pass a sessionid")
+        raise ValueError("credential login failed (%s) — pass a sessionid from a browser login"
+                         % (res.get("reason") or "unknown"))
     if not cookies:
         raise ValueError("make_ig_web_socket needs `sessionid`, `cookies`, or username+password")
     if not web_user_id:
